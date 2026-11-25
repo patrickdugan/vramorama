@@ -151,6 +151,7 @@ impl Scanner {
             (r.luid, r.mib, r.shared_mib, r.util) = (u.luid, u.dedicated / MIB, u.shared / MIB, u.util);
             rows.push(r);
         }
+        crate::run::attribute_tagged(&mut rows);
         rows.sort_by(|a, b| b.mib.cmp(&a.mib).then(a.pid.cmp(&b.pid)));
         rows
     }

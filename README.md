@@ -85,6 +85,7 @@ is required: no SDK headers, no import libraries beyond what Rust itself links.
 | `vramorama crashes` | Why the machine rebooted: each unexpected reboot in the event log (default last 30 days) with its decoded bugcheck, the driver module blamed, whether it was in Modern Standby, GPU resets before it, what a `watch --log` file shows for the minutes before, and a verdict. Read-only. `--days N`, `--last N`, `--log FILE`, `--json`. See [Crashes and risks](#crashes-and-risks). |
 | `vramorama doctor` | Read-only risk checks with advice: screen-off timeout on a Modern Standby PC, display-driver age, commit charge and free RAM, spill into shared GPU memory, power cap, recent GPU resets. Changes no setting. `--json`. |
 | `vramorama leases` | The lease ledger, how much a new request could get right now, memory held by processes outside any lease, and any spill. `--json`. |
+| `vramorama tag LEASE PID...` / `renew LEASE` | Attribute processes with no lease tag (WSL's `vmwp.exe`) to an admitted lease and restart its reservation, or only restart it, before a pending lease falls off. `--force`. |
 | `vramorama hook` | A Claude Code `PreToolUse` hook that stops WMI / Task Scheduler launches that would strip a job's tags. See [The agent hook](#the-agent-hook). |
 | `vramorama idle` | Processes that held memory but did no GPU work for `--window` seconds (default 20), each judged *stale* or *idle*. See [Idle holders](#idle-holders). |
 | `vramorama reclaim [PID…]` | Re-checks idle holders (all stale ones if no PID is given) and prints the command that would free them. With `--ram` it frees RAM instead and stops supervised jobs from the top (see [Supervisors](#supervisors)). It never stops anything itself. |
@@ -308,6 +309,17 @@ lease 234228b0 pid 42620 (started through WMI, outside this session)
   admission, long enough to start and load a model. After that the lease is charged only for what
   its processes hold (`leases` shows it as `holding`), so a queue runner that leased memory and
   sat empty, or a job that asked for more than it uses, does not keep memory from everyone else.
+  Before it lapses a lease is **pending** for `--pending-secs` more (default 600, 0 skips it): its
+  unallocated remainder is still reserved in full, `leases` shows `pending` with the time left, and
+  the waiting lines of the requests it holds back name it. This is for memory the lease holds that
+  vramorama cannot see as the lease's: inside WSL the GPU memory belongs to an untagged `vmwp.exe`
+  (2026-11-25: a 15 GiB lease loading a model for 844 s lapsed at 600 s and a second job was admitted
+  onto the same memory, 1 GiB spilled into RAM). `vramorama tag LEASE PID...` attributes such a
+  process to the lease (its memory then counts as the lease's own) and restarts the lease's 10
+  minutes; `vramorama renew LEASE` only restarts them. Only the lease's job, the session or owner
+  that asked for it, or `--force` may. With no tag or renewal the reservation falls off when the
+  pending time ends, logged once by a waiting `run`. A 0.15 binary reading the same ledger ignores
+  the pending stage and tags and drops the reservation after the first 10 minutes.
 - **Spill, thrash and a power cap stop admission.** While any process on the card has spilled into
   system memory (see [Spill](#spill)), processes are taking turns on it (see [Thrash](#thrash)), or
   an NVIDIA card is power-capped (see [Power cap](#power-cap)), nothing is admitted. Nor is anything

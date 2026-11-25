@@ -83,7 +83,7 @@ USAGE
                 [--settle SECS] [--headroom MIB] [--adapter NAME] [--strict-fifo] [--quiet]
                 [--restart N] [--guard-power SECS] [--pause-exit CODE] [--enforce-vram SLACK_MIB]
                 [--max-commit PCT] [--allow-display-off] [--no-keep-awake] [--keep-tree]
-                [--after TARGET]... [--after-quiet SECS] -- COMMAND...
+                [--after TARGET]... [--after-quiet SECS] [--pending-secs SECS] -- COMMAND...
       Wait until SIZE (e.g. 9G, 6000M) fits on the card, first come first served, then
       run COMMAND tagged VRAMORAMA_LEASE=<id> and keep the reservation until it and its
       children exit. A small request may go ahead of a larger one that cannot start yet, if
@@ -101,6 +101,13 @@ USAGE
       The job runs in a Job Object: if vramorama dies the job dies with it, and when the job's main
       process exits, processes it left behind are listed and terminated so their RAM comes back.
       --keep-tree skips this for a job that leaves a daemon running on purpose. (--detach: no job object.)
+      A lease reserves its whole SIZE for 10 min after admission (the job loading its model), then
+      stays pending for --pending-secs SECS (default 600; 0 skips it): still reserved in full, so
+      nothing is admitted onto that memory, and shown as `pending` by `leases` and in the waiting
+      lines of the requests it holds back. `tag` or `renew` before it ends keeps the lease; with
+      no tag, renewal or attributed use it falls off (logged once) and the lease is charged only
+      for what its own processes hold. A 0.15 binary reading the same ledger ignores the pending
+      stage and the tags: it drops the reservation after the 10 min.
       --after TARGET (repeatable) queues behind work that was not started through `run`: the
       lease is not considered until TARGET holds under 256 MiB on the card and has stayed so for
       --after-quiet SECS (default 120), so a job that unloads one model and loads the next is
@@ -141,6 +148,12 @@ USAGE
       recent GPU resets and the crash record. Changes no setting.
   vramorama leases [--json] [--headroom MIB] [--adapter NAME]
       Current leases, and how much a new request could get now.
+  vramorama tag LEASE PID... [--force]
+      Attribute processes to an admitted lease: the memory they hold on the card counts as the lease's
+      own (WSL's GPU memory shows as an untagged vmwp.exe), and its reservation starts over. Only the
+      lease's own job, the session or owner that asked for it, or --force may.
+  vramorama renew LEASE [--force]
+      Restart an admitted lease's reservation (10 min reserved, then pending) without attributing anything.
   vramorama hook
       Claude Code PreToolUse hook: blocks WMI / Task Scheduler launches that would
       strip a job's session tags (exit code 2 with the reason on stderr).
@@ -312,6 +325,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
         "ps" | "sessions" | "ram" | "thrash" | "watch" | "trace" | "leases" | "idle" | "gui" | "power" | "crashes"
         | "doctor" => os_command(cmd, parse_opts(rest)?).map(|()| 0),
         "reclaim" => os_reclaim(parse_opts(rest)?),
+        "tag" | "renew" => os_tag(cmd, parse_opts(rest)?).map(|()| 0),
         other => Err(format!("unknown command {other}; see --help")),
     }
 }
@@ -381,6 +395,7 @@ fn os_run(args: &[String]) -> Result<i32, String> {
         policy: guard::Policy::default(),
         after: Vec::new(),
         after_quiet_secs: after::DEFAULT_QUIET_SECS,
+        pending_secs: ledger::PENDING_SECS,
         argv,
     };
     let mut it = flags.iter();
@@ -409,6 +424,7 @@ fn os_run(args: &[String]) -> Result<i32, String> {
             }
             "--after" => o.after.push(after::Target::parse(&value("--after")?)?),
             "--after-quiet" => o.after_quiet_secs = secs(value("--after-quiet")?, "--after-quiet")?,
+            "--pending-secs" => o.pending_secs = secs(value("--pending-secs")?, "--pending-secs")?,
             "--allow-display-off" => o.awake = sys::Awake::System,
             "--no-keep-awake" => o.awake = sys::Awake::Off,
             "--keep-tree" => o.keep_tree = true,
@@ -440,6 +456,23 @@ start `run` itself detached (for example with Start-Process or the agent's own b
             .into());
     }
     run::run(&o)
+}
+
+#[cfg(windows)]
+fn os_tag(cmd: &str, o: Opts) -> Result<(), String> {
+    let usage = if cmd == "tag" { "usage: vramorama tag LEASE PID..." } else { "usage: vramorama renew LEASE" };
+    let [lease, pids @ ..] = o.positional.as_slice() else { return Err(usage.into()) };
+    if (cmd == "tag") == pids.is_empty() {
+        return Err(usage.into());
+    }
+    let pids =
+        pids.iter().map(|p| p.parse::<u32>().map_err(|_| format!("not a pid: {p}"))).collect::<Result<Vec<_>, _>>()?;
+    run::renew(lease, &pids, o.force)
+}
+
+#[cfg(not(windows))]
+fn os_tag(_cmd: &str, _o: Opts) -> Result<(), String> {
+    Err("`tag` and `renew` need Windows in this version.".into())
 }
 
 #[cfg(windows)]

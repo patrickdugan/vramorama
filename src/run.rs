@@ -57,6 +57,8 @@ pub struct RunOpts {
     /// unloaded (`--after-quiet`).
     pub after: Vec<crate::after::Target>,
     pub after_quiet_secs: f64,
+    /// How long the lease stays pending once its grace period is over (`--pending-secs`).
+    pub pending_secs: f64,
     pub argv: Vec<String>,
 }
 
@@ -238,6 +240,143 @@ fn prune(root: &Path, by_lease: &HashMap<String, u64>) -> Vec<Lease> {
     with_legacy(keep, by_lease)
 }
 
+/// The pending leases a waiting line names as holding memory back (empty when there are none). Minutes,
+/// so the line changes once a minute at most.
+fn pending_note(leases: &[Lease], by_lease: &HashMap<String, u64>, now: f64) -> String {
+    let list: Vec<String> = ledger::pending(leases, by_lease, now)
+        .into_iter()
+        .map(|(id, mib, min)| format!("{id} ({} MiB, up to {min} min left)", thousands(mib)))
+        .collect();
+    if list.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; pending, still reserved in full: {} (its processes are not attributed to it: `vramorama tag LEASE PID` or `renew LEASE` keeps it, else it falls off)",
+        list.join(", ")
+    )
+}
+
+/// Logs, once, each lease whose reservation has fallen off since the last check. Called by waiting `run`s
+/// with the ledger locked; the mark in the lease file keeps the others from logging it again.
+fn log_lapses(root: &Path, leases: &[Lease], by_lease: &HashMap<String, u64>, now: f64, quiet: bool) {
+    for l in leases.iter().filter(|l| !l.lapse_logged && ledger::reservation_lapsed(l, now)) {
+        // Leases of the old ledger are shown here but never written.
+        if !ledger::leases_dir(root).join(format!("{}.json", l.id)).exists() {
+            continue;
+        }
+        let mut marked = l.clone();
+        marked.lapse_logged = true;
+        if ledger::write(root, &marked).is_ok() && !quiet {
+            let held = by_lease.get(&l.id).copied().unwrap_or(0);
+            let pending = l.pending_secs.unwrap_or(ledger::PENDING_SECS);
+            eprintln!(
+                "vramorama: {} lease {} no longer reserves its {} MiB: {} then {} s pending with no tag or renewal; it is charged for the {} MiB its tagged processes hold",
+                crate::sys::fmt_local_secs(now),
+                l.id,
+                thousands(l.vram_mib),
+                duration(ledger::RESERVE_GRACE_SECS),
+                pending,
+                thousands(held)
+            );
+        }
+    }
+}
+
+/// Gives each process that `vramorama tag` attributed to a lease (and still is the process it was
+/// when tagged) that lease, as if it had inherited the tag. How WSL's `vmwp.exe` gets counted.
+pub fn attribute_tagged(rows: &mut [crate::scan::Row]) {
+    let Some(root) = ledger::dir() else { return };
+    let mut by_pid: HashMap<u32, (String, Option<u64>)> = HashMap::new();
+    for l in ledger::read_all(&root).into_iter().filter(|l| !l.tagged.is_empty()) {
+        for (pid, started) in &l.tagged {
+            by_pid.insert(*pid, (l.id.clone(), *started));
+        }
+    }
+    for r in rows.iter_mut().filter(|r| r.owner.lease.is_none()) {
+        if let Some((id, started)) = by_pid.get(&r.pid) {
+            if started.is_none_or(|s| procs::created(r.pid) == Some(s)) {
+                r.owner.lease = Some(id.clone());
+            }
+        }
+    }
+}
+
+/// `vramorama renew LEASE` and `vramorama tag LEASE PID...`: restart the lease's grace period, and for
+/// `tag` attribute the processes (WSL's `vmwp.exe`, a server started outside the job) so the memory they
+/// hold counts as the lease's own. Allowed from the lease's own job, its asking session or owner, or with
+/// `--force`; the ledger records no other identity.
+pub fn renew(lease: &str, pids: &[u32], force: bool) -> Result<(), String> {
+    let root =
+        ledger::dir().ok_or("cannot find your profile folder (USERPROFILE) for the ledger; set VRAMORAMA_HOME")?;
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let me = Owner::from_env(&env);
+    let now = unix_now();
+    let mut started = Vec::new();
+    for &pid in pids {
+        started.push((pid, procs::created(pid).ok_or(format!("no process {pid} is running"))?));
+    }
+    let (l, before) = {
+        let _l = lock(&root)?;
+        let mut l = ledger::read_all(&root)
+            .into_iter()
+            .find(|l| l.id.eq_ignore_ascii_case(lease))
+            .ok_or(format!("no lease {lease}; `vramorama leases` lists them"))?;
+        if l.state != State::Admitted {
+            return Err(format!("lease {} is still waiting; there is no reservation to renew yet", l.id));
+        }
+        let own = me.lease.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(&l.id));
+        let asker = l.session.is_some() && me.agent_session_key() == l.session;
+        let owner = l.owner.is_some() && me.key() == l.owner;
+        if !(force || own || asker || owner) {
+            return Err(format!(
+                "lease {} belongs to {}; only its job, that session or that owner may renew it (--force overrides)",
+                l.id,
+                l.session.as_deref().or(l.owner.as_deref()).unwrap_or("another job")
+            ));
+        }
+        let before = ledger::reservation(&l, now);
+        for &(pid, t) in &started {
+            l.tagged.retain(|(p, _)| *p != pid);
+            l.tagged.push((pid, Some(t)));
+        }
+        l.renewed_at = Some(now);
+        l.lapse_logged = false;
+        ledger::write(&root, &l)?;
+        (l, before)
+    };
+    if before == ledger::Reservation::Lapsed {
+        println!(
+            "lease {} had already fallen off; it reserves its {} MiB again from now (anything admitted since is already on the card)",
+            l.id,
+            thousands(l.vram_mib)
+        );
+    }
+    println!(
+        "lease {} reserved in full for {} more, then pending for {}",
+        l.id,
+        duration(ledger::RESERVE_GRACE_SECS),
+        duration(l.pending_secs.unwrap_or(ledger::PENDING_SECS))
+    );
+    if !started.is_empty() {
+        // What the tagged processes hold on the card now, so a wrong pid shows at once.
+        let held = pick_card(None).and_then(|card| Ok(observe(&mut Sampler::open()?, &mut Scanner::default(), &card)));
+        for (pid, _) in &started {
+            match &held {
+                Ok(v) => {
+                    let mib: u64 = v.procs.iter().filter(|(p, _)| p == pid).map(|(_, m)| m).sum();
+                    println!(
+                        "  pid {pid} attributed: holds {} MiB on the card now{}",
+                        thousands(mib),
+                        if mib == 0 { " (nothing yet; it counts once it does)" } else { "" }
+                    );
+                }
+                Err(_) => println!("  pid {pid} attributed"),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unix_now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
@@ -353,12 +492,16 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
         after: o.after.iter().map(crate::after::Target::label).collect(),
         // Deferred until the first check shows its --after work unloaded.
         deferred: !o.after.is_empty(),
+        renewed_at: None,
+        pending_secs: Some(o.pending_secs),
+        tagged: Vec::new(),
+        lapse_logged: false,
     };
     let mut sampler = Sampler::open()?;
     let mut scanner = Scanner::default();
     {
         let _l = lock(&root)?;
-        ledger::write(&root, &me)?;
+        ledger::write_keep(&root, &me)?;
     }
 
     let start = Instant::now();
@@ -407,8 +550,9 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
             let _l = lock(&root)?;
             let leases = prune(&root, &view.by_lease);
             if !leases.iter().any(|l| l.id == me.id) {
-                ledger::write(&root, &me)?; // removed by hand; put the request back
+                ledger::write_keep(&root, &me)?; // removed by hand; put the request back
             }
+            log_lapses(&root, &leases, &view.by_lease, unix_now(), o.quiet);
             let outstanding = ledger::outstanding(&leases, &view.by_lease, unix_now());
             let avail = ledger::available(card.total_mib, view.used_mib, outstanding, o.headroom_mib);
             let committed = view.used_mib + outstanding;
@@ -432,7 +576,7 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
             };
             if me.deferred != after_note.is_some() {
                 me.deferred = after_note.is_some();
-                ledger::write(&root, &me)?;
+                ledger::write_keep(&root, &me)?;
             }
             let then =
                 (!admissible).then(|| admit::then_waiting(o.vram_mib, avail, ledger::queue_position(&me, &leases)));
@@ -457,7 +601,7 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
                 } else if since.elapsed().as_secs_f64() >= o.settle_secs {
                     me.state = State::Admitted;
                     me.admitted_at = Some(unix_now());
-                    ledger::write(&root, &me)?;
+                    ledger::write_keep(&root, &me)?;
                     let ahead = ledger::jumped(&me, &leases);
                     if !ahead.is_empty() && !o.quiet {
                         eprintln!(
@@ -482,12 +626,13 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
                 fits_since = None;
                 let ahead = ledger::queue_position(&me, &leases);
                 Some(format!(
-                    "{} MiB available ({} in use, {} reserved by running jobs, {} headroom){}",
+                    "{} MiB available ({} in use, {} reserved by running jobs, {} headroom){}{}",
                     thousands(avail.max(0) as u64),
                     thousands(view.used_mib),
                     thousands(outstanding),
                     thousands(o.headroom_mib),
-                    if ahead > 0 { format!("; {ahead} earlier request(s) queued") } else { String::new() }
+                    if ahead > 0 { format!("; {ahead} earlier request(s) queued") } else { String::new() },
+                    pending_note(&leases, &view.by_lease, unix_now())
                 ))
             }
         };
@@ -561,7 +706,7 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
     me.job_started = procs::created(pid);
     {
         let _l = lock(&root)?;
-        ledger::write(&root, &me)?;
+        ledger::write_keep(&root, &me)?;
     }
     match started {
         Started::Detached { pid, how } => {
@@ -601,7 +746,7 @@ fn readmit(root: &Path, me: &mut Lease, o: &RunOpts, card: &Card, view: &View) -
     let _l = lock(root)?;
     let leases = prune(root, &view.by_lease);
     if !leases.iter().any(|l| l.id == me.id) {
-        ledger::write(root, me)?; // removed by hand; put the request back
+        ledger::write_keep(root, me)?; // removed by hand; put the request back
     }
     let outstanding = ledger::outstanding(&leases, &view.by_lease, unix_now());
     let avail = ledger::available(card.total_mib, view.used_mib, outstanding, o.headroom_mib);
@@ -615,7 +760,7 @@ fn readmit(root: &Path, me: &mut Lease, o: &RunOpts, card: &Card, view: &View) -
     }
     me.state = State::Admitted;
     me.admitted_at = Some(unix_now());
-    ledger::write(root, me)?;
+    ledger::write_keep(root, me)?;
     Ok(None)
 }
 
@@ -715,7 +860,7 @@ fn supervise(
         me.job_started = None;
         {
             let _l = lock(root)?;
-            ledger::write(root, me)?;
+            ledger::write_keep(root, me)?;
         }
         std::thread::sleep(Duration::from_secs(RESTART_COOLDOWN_SECS));
         plog.after_pause();
@@ -773,7 +918,7 @@ fn supervise(
                 me.admitted_at = None;
                 {
                     let _l = lock(root)?;
-                    ledger::write(root, me)?;
+                    ledger::write_keep(root, me)?;
                 }
                 if !o.quiet {
                     eprintln!(
@@ -792,7 +937,7 @@ fn supervise(
         me.job_pid = Some(child.id());
         me.job_started = procs::created(child.id());
         let _l = lock(root)?;
-        ledger::write(root, me)?;
+        ledger::write_keep(root, me)?;
     }
 }
 
@@ -936,6 +1081,13 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
                 if let Value::Obj(kv) = &mut v {
                     kv.push(("using_mib".into(), view.by_lease.get(&l.id).copied().unwrap_or(0).into()));
                     kv.push(("reservation_lapsed".into(), ledger::reservation_lapsed(l, now).into()));
+                    let (state, left) = match ledger::reservation(l, now) {
+                        ledger::Reservation::Held => ("held", None),
+                        ledger::Reservation::Pending { left } => ("pending", Some(left)),
+                        ledger::Reservation::Lapsed => ("lapsed", None),
+                    };
+                    kv.push(("reservation".into(), state.into()));
+                    kv.push(("pending_left_secs".into(), left.into()));
                     kv.push(("legacy_ledger".into(), legacy.contains(&l.id).into()));
                 }
                 v
@@ -1009,8 +1161,10 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
         let state = match l.state {
             State::Waiting if l.deferred => "deferred",
             State::Waiting => "waiting",
-            // Past the grace period an admitted lease is charged only for what it holds.
+            // Past the grace period an admitted lease stays reserved in full while pending, then is
+            // charged only for what it holds.
             State::Admitted if ledger::reservation_lapsed(l, now) => "holding",
+            State::Admitted if matches!(ledger::reservation(l, now), ledger::Reservation::Pending { .. }) => "pending",
             State::Admitted => "admitted",
         };
         let using = view.by_lease.get(&l.id).copied().unwrap_or(0);
@@ -1028,6 +1182,21 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
             l.cmd
         );
         println!("{}", ellipsize(&line, width));
+    }
+    for l in &leases {
+        if let ledger::Reservation::Pending { left } = ledger::reservation(l, now) {
+            println!(
+                "  lease {} is pending: its unallocated memory is still reserved for {} more; `vramorama tag {} PID` (a process holding its memory that carries no tag, such as WSL's vmwp.exe) or `vramorama renew {}` keeps it, otherwise it falls off",
+                l.id,
+                duration(left),
+                l.id,
+                l.id
+            );
+        }
+        if !l.tagged.is_empty() {
+            let pids: Vec<String> = l.tagged.iter().map(|(p, _)| p.to_string()).collect();
+            println!("  lease {} has attributed process(es): {}", l.id, pids.join(", "));
+        }
     }
     for l in leases.iter().filter(|l| !l.after.is_empty() && l.state == State::Waiting) {
         println!(

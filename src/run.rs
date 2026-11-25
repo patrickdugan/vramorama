@@ -311,9 +311,18 @@ pub fn renew(lease: &str, pids: &[u32], force: bool) -> Result<(), String> {
     let env: Vec<(String, String)> = std::env::vars().collect();
     let me = Owner::from_env(&env);
     let now = unix_now();
-    let mut started = Vec::new();
+    // A process that cannot be opened (WSL's vmwp.exe runs elevated: access denied) has no creation time to
+    // record, so it is accepted when it holds memory on the card, the same list `ps` shows. Its tag then
+    // matches by pid alone, which a recycled pid could fool; `attribute_tagged` only applies it to a
+    // process that holds GPU memory.
+    let view = pick_card(None).and_then(|card| Ok(observe(&mut Sampler::open()?, &mut Scanner::default(), &card)));
+    let mut started: Vec<(u32, Option<u64>)> = Vec::new();
     for &pid in pids {
-        started.push((pid, procs::created(pid).ok_or(format!("no process {pid} is running"))?));
+        let created = procs::created(pid);
+        if created.is_none() && !view.as_ref().is_ok_and(|v| v.procs.iter().any(|(p, _)| *p == pid)) {
+            return Err(format!("no process {pid} is running or holding memory on the card"));
+        }
+        started.push((pid, created));
     }
     let (l, before) = {
         let _l = lock(&root)?;
@@ -337,7 +346,7 @@ pub fn renew(lease: &str, pids: &[u32], force: bool) -> Result<(), String> {
         let before = ledger::reservation(&l, now);
         for &(pid, t) in &started {
             l.tagged.retain(|(p, _)| *p != pid);
-            l.tagged.push((pid, Some(t)));
+            l.tagged.push((pid, t));
         }
         l.renewed_at = Some(now);
         l.lapse_logged = false;
@@ -359,9 +368,11 @@ pub fn renew(lease: &str, pids: &[u32], force: bool) -> Result<(), String> {
     );
     if !started.is_empty() {
         // What the tagged processes hold on the card now, so a wrong pid shows at once.
-        let held = pick_card(None).and_then(|card| Ok(observe(&mut Sampler::open()?, &mut Scanner::default(), &card)));
-        for (pid, _) in &started {
-            match &held {
+        for (pid, t) in &started {
+            if t.is_none() {
+                println!("  pid {pid} cannot be opened (access denied): matched by pid alone, without a creation time");
+            }
+            match &view {
                 Ok(v) => {
                     let mib: u64 = v.procs.iter().filter(|(p, _)| p == pid).map(|(_, m)| m).sum();
                     println!(

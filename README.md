@@ -317,7 +317,7 @@ lease 234228b0 pid 42620 (started through WMI, outside this session)
   onto the same memory, 1 GiB spilled into RAM). `vramorama tag LEASE PID...` attributes such a
   process to the lease (its memory then counts as the lease's own) and restarts the lease's 10
   minutes; `vramorama renew LEASE` only restarts them. Only the lease's job, the session or owner
-  that asked for it, or `--force` may. With no tag or renewal the reservation falls off when the
+  that asked for it, or `--force` may. A process that cannot be opened (an elevated `vmwp.exe`: access denied) is accepted when it holds GPU memory and is matched by pid alone, a weaker check than the creation time used otherwise. With no tag or renewal the reservation falls off when the
   pending time ends, logged once by a waiting `run`. A 0.15 binary reading the same ledger ignores
   the pending stage and tags and drops the reservation after the first 10 minutes.
 - **Spill, thrash and a power cap stop admission.** While any process on the card has spilled into

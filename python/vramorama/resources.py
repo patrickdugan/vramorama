@@ -12,10 +12,11 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,10 +72,17 @@ def plan(
     client: Client | None = None,
     python: str = sys.executable,
     report: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> Plan:
-    """The argv that runs command with these resources, without running it."""
+    """The argv that runs command with these resources, without running it.
+
+    Inside a running lease (VRAMORAMA_LEASE in the environment, which `vramorama run` sets for its job
+    and everything it starts), a GPU request queues no second lease: it would wait on the memory its own
+    parent holds. The job runs inside the outer lease, with its RAM cap recorded but not waited for.
+    """
     if not command:
         raise ResourceError("empty command")
+    outer_lease = (os.environ if environ is None else environ).get("VRAMORAMA_LEASE")
     if resources.priority not in PRIORITIES:
         raise ResourceError(f"priority must be one of {PRIORITIES}")
     client = client or Client()
@@ -95,6 +103,10 @@ def plan(
     if not vram_mib:
         mode = "ramcap" if cap else "direct"
         return Plan(argv=[*cap, *command], mode=mode, ram_mib=ram_mib, report=str(report) if report else None)
+    if outer_lease:
+        return Plan(argv=[*cap, *command], mode="inside_lease", vram_mib=vram_mib, ram_mib=ram_mib,
+                    report=str(report) if report else None,
+                    notes=[f"inside lease {outer_lease}: its GPU memory is the parent's; no nested lease queued"])
     if not client.available:
         raise ResourceError("a GPU job needs vramorama to queue it: install it or set VRAMORAMA_EXE")
     assert client.command is not None

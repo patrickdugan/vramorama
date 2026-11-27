@@ -99,7 +99,8 @@ class PlanTest(unittest.TestCase):
         memory = Memory(total_mib=48000, available_mib=9000, commit_mib=69000, commit_limit_mib=100000)
         with mock.patch("vramorama.resources.read_memory", return_value=memory):
             p = plan(["python", "train.py"], Resources(vram="9G", ram="12G", owner="trainer", guard_power=120,
-                                                     after=("owner:squid5080-serve",)), client=client, python="py")
+                                                     after=("owner:squid5080-serve",)), client=client, python="py",
+                     environ={})
         self.assertEqual(p.mode, "queue")
         self.assertEqual(p.argv[:6], ["vramorama.exe", "run", "--vram", "9G", "--max-commit", "79"])  # 92 - 12288/1000
         self.assertIn("--guard-power", p.argv)
@@ -111,7 +112,22 @@ class PlanTest(unittest.TestCase):
 
     def test_gpu_job_without_vramorama_is_refused(self) -> None:
         with self.assertRaises(ResourceError):
-            plan(["x"], Resources(vram="4G"), client=Client([]))
+            plan(["x"], Resources(vram="4G"), client=Client([]), environ={})
+
+    def test_gpu_job_inside_a_lease_queues_no_nested_lease(self) -> None:
+        # A job started by `vramorama run` (VRAMORAMA_LEASE set) asking for the card again would wait on
+        # the memory its own parent holds; it runs inside the outer lease instead.
+        p = plan(["python", "bench.py"], Resources(vram="9G", ram="1G"), client=Client(["vramorama.exe"]),
+                 python="py", environ={"VRAMORAMA_LEASE": "8c1f0a2b"})
+        self.assertEqual(p.mode, "inside_lease")
+        self.assertNotIn("vramorama.exe", p.argv)
+        self.assertIn("--register", p.argv)
+        self.assertNotIn("--reserve", p.argv)
+        self.assertEqual(p.argv[-3:], ["--", "python", "bench.py"])
+        self.assertIn("8c1f0a2b", p.notes[0])
+        cpu = plan(["python", "bench.py"], Resources(ram="1G"), client=Client([]), python="py",
+                   environ={"VRAMORAMA_LEASE": "8c1f0a2b"})
+        self.assertEqual(cpu.mode, "ramcap")
 
 
 class ReservationTest(unittest.TestCase):

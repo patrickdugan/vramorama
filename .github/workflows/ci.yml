@@ -58,6 +58,16 @@ jobs:
         run: cargo test --locked --offline
       - name: Build without warnings
         run: RUSTFLAGS="-D warnings" cargo build --locked --offline
+
+  python-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
       - name: Python client (preinstalled Python, standard library only)
         run: |
           python3 --version

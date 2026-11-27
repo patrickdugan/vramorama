@@ -707,6 +707,16 @@ meant to outlive `run`.
   `ReadProcessMemory` for the command line, working folder and environment; `GetProcessTimes` to
   rule out recycled pids when walking parents.
 
+## Python client
+
+[`python/`](python/README.md) is a standard-library package for gyms and agent apps: it plans and runs
+jobs through the lease queue (`vramorama run`), runs CPU and GPU jobs under a hard RAM cap
+(`python -m vramorama.ramcap`, a Windows Job Object memory limit on the whole process tree) after
+waiting for room in shared RAM reservations, and returns the card, the queue, power cap, commit charge
+and reservations as one dictionary. A GPU lease's `--max-commit` gate is chosen so the job is admitted
+only while its RAM still fits. Install with
+`pip install "vramorama @ git+https://github.com/patrickdugan/vramorama#subdirectory=python"`.
+
 ## Supply chain
 
 vramorama has **no dependencies**: `[dependencies]` is empty, `Cargo.lock` lists only vramorama,

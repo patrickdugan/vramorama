@@ -38,6 +38,12 @@ jobs:
           else
             echo "::notice::ps exited $? on a runner without GPU counters"
           fi
+      - name: Python client (preinstalled Python, standard library only)
+        shell: bash
+        run: |
+          python --version
+          python -m unittest discover -s python/tests -v
+          VRAMORAMA_EXE="$PWD/target/release/vramorama.exe" PYTHONPATH=python python -m vramorama status
 
   linux:
     runs-on: ubuntu-latest
@@ -52,3 +58,7 @@ jobs:
         run: cargo test --locked --offline
       - name: Build without warnings
         run: RUSTFLAGS="-D warnings" cargo build --locked --offline
+      - name: Python client (preinstalled Python, standard library only)
+        run: |
+          python3 --version
+          python3 -m unittest discover -s python/tests -v

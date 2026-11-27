@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vramorama"
+version = "0.1.0"
+description = "Queue GPU jobs through vramorama, cap and admit their RAM, and read the card, the lease queue and RAM. Standard library only."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+classifiers = [
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+]
+
+[project.urls]
+Repository = "https://github.com/patrickdugan/vramorama"
+
+[tool.setuptools]
+packages = ["vramorama"]

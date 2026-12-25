@@ -50,6 +50,8 @@ pub struct Lease {
     pub tagged: Vec<(u32, Option<u64>)>,
     /// The fall-off of this lease's reservation has been logged (once, by a waiting `run`).
     pub lapse_logged: bool,
+    /// Set by `vramorama preempt` to ask this lease's supervisor to stop its job and push it back into the queue.
+    pub requeue_requested: bool,
 }
 
 impl Lease {
@@ -86,6 +88,7 @@ impl Lease {
                 ),
             ),
             ("lapse_logged", self.lapse_logged.into()),
+            ("requeue_requested", self.requeue_requested.into()),
         ])
     }
 
@@ -134,6 +137,7 @@ impl Lease {
                 })
                 .collect(),
             lapse_logged: matches!(v.get("lapse_logged"), Some(Value::Bool(true))),
+            requeue_requested: matches!(v.get("requeue_requested"), Some(Value::Bool(true))),
         })
     }
 }
@@ -237,6 +241,78 @@ pub fn still_growing(base: u64, committed: u64) -> bool {
 /// minus outstanding reservations, minus headroom. Negative when over-committed.
 pub fn available(total: u64, used: u64, outstanding: u64, headroom: u64) -> i64 {
     total as i64 - used as i64 - outstanding as i64 - headroom as i64
+}
+
+/// Default slack (MiB) above a lease's declared VRAM before it counts as overrunning its lease.
+pub const OVERRUN_SLACK_MIB: u64 = 512;
+
+/// Default minimum free MiB (above `headroom`) below which an overrun triggers preemption of the newest lease.
+pub const OVERRUN_MIN_FREE_MIB: u64 = 1536;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overrun {
+    pub id: String,
+    pub leased_mib: u64,
+    pub used_mib: u64,
+    pub over_mib: u64,
+}
+
+/// Admitted leases whose actual VRAM usage exceeds `vram_mib + slack_mib`, oldest first.
+pub fn overruns(leases: &[Lease], usage: &HashMap<String, u64>, slack_mib: u64) -> Vec<Overrun> {
+    leases
+        .iter()
+        .filter(|l| l.state == State::Admitted)
+        .filter_map(|l| {
+            let used = usage.get(&l.id).copied().unwrap_or(0);
+            (used > l.vram_mib.saturating_add(slack_mib)).then(|| Overrun {
+                id: l.id.clone(),
+                leased_mib: l.vram_mib,
+                used_mib: used,
+                over_mib: used.saturating_sub(l.vram_mib),
+            })
+        })
+        .collect()
+}
+
+/// Pick the 2nd (most recently admitted) lease to push back into the queue when actual use vs. projected
+/// leases leaves the card too tight. Returns `None` when fewer than 2 leases are admitted, no admitted
+/// lease exceeds `vram_mib + slack_mib`, or free memory is still comfortably above `headroom_mib + min_free_mib`.
+pub fn overrun_victim(
+    leases: &[Lease],
+    usage: &HashMap<String, u64>,
+    card_total_mib: u64,
+    used_on_card_mib: u64,
+    headroom_mib: u64,
+    slack_mib: u64,
+    min_free_mib: u64,
+) -> Option<Overrun> {
+    let admitted: Vec<&Lease> = leases.iter().filter(|l| l.state == State::Admitted).collect();
+    if admitted.len() < 2 {
+        return None;
+    }
+    let ovs = overruns(leases, usage, slack_mib);
+    if ovs.is_empty() {
+        return None;
+    }
+    let pressure_threshold = card_total_mib.saturating_sub(headroom_mib).saturating_sub(min_free_mib);
+    if used_on_card_mib < pressure_threshold {
+        return None;
+    }
+    let mut by_newest = admitted;
+    by_newest.sort_by(|a, b| {
+        (b.admitted_at.unwrap_or(0.0), b.created, &b.id)
+            .partial_cmp(&(a.admitted_at.unwrap_or(0.0), a.created, &a.id))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    // Always push back the 2nd (most recently admitted) lease so the first/oldest keeps the card cleanly.
+    let victim = by_newest[0];
+    let used = usage.get(&victim.id).copied().unwrap_or(0);
+    Some(Overrun {
+        id: victim.id.clone(),
+        leased_mib: victim.vram_mib,
+        used_mib: used,
+        over_mib: used.saturating_sub(victim.vram_mib),
+    })
 }
 
 /// First come, first served: `me` goes when it fits and nothing that queued earlier is still
@@ -355,6 +431,7 @@ pub fn write_keep(root: &Path, lease: &Lease) -> Result<(), String> {
         l.renewed_at = old.renewed_at;
         l.tagged = old.tagged;
         l.lapse_logged = old.lapse_logged;
+        l.requeue_requested = l.requeue_requested || old.requeue_requested;
     }
     write(root, &l)
 }
@@ -397,6 +474,7 @@ mod tests {
             pending_secs: None,
             tagged: Vec::new(),
             lapse_logged: false,
+            requeue_requested: false,
         }
     }
 
@@ -600,6 +678,28 @@ mod tests {
         assert_eq!(dir_from(p("/tmp/scratch"), p(r"C:\Users\me"), None), p("/tmp/scratch"));
         assert_eq!(dir_from(None, None, p("/home/me")), Some(PathBuf::from("/home/me").join(".vramorama")));
         assert_eq!(dir_from(None, None, None), None);
+    }
+
+    #[test]
+    fn overrun_victim_picks_the_newer_lease_when_tight() {
+        let mut a = lease("a", State::Admitted, 5500, 1.0);
+        let mut b = lease("b", State::Admitted, 3500, 2.0);
+        a.admitted_at = Some(10.0);
+        b.admitted_at = Some(20.0);
+        let usage = HashMap::from([("a".to_string(), 8042u64), ("b".to_string(), 6341u64)]);
+        // Two overrunning hogs on a tight 16 GiB card -> pick the 2nd (newer) admitted lease `b`.
+        let v = overrun_victim(&[a.clone(), b.clone()], &usage, 16003, 14388, 512, 512, 1536).unwrap();
+        assert_eq!(v.id, "b");
+        assert_eq!(v.used_mib, 6341);
+        assert_eq!(v.over_mib, 2841);
+        // If there is plenty of free VRAM left, do not preempt.
+        assert_eq!(overrun_victim(&[a.clone(), b.clone()], &usage, 24000, 14388, 512, 512, 1536), None);
+        // Single admitted lease overrunning -> no 2nd lease to push back.
+        assert_eq!(overrun_victim(&[a.clone()], &usage, 16003, 14388, 512, 512, 1536), None);
+        // If only the 1st lease overran while the 2nd stayed inside its lease, still evict the 2nd to clear the card.
+        let usage_first_only = HashMap::from([("a".to_string(), 11500u64), ("b".to_string(), 3000u64)]);
+        let v2 = overrun_victim(&[a, b], &usage_first_only, 16003, 14500, 512, 512, 1536).unwrap();
+        assert_eq!(v2.id, "b");
     }
 
     #[test]

@@ -19,12 +19,41 @@ pub const GAP_SECS: f64 = 30.0;
 
 /// Every health condition that keeps anything from being admitted right now, in words, in a fixed
 /// order: spill, thrash, power cap, commit charge.
+#[cfg(test)]
 pub fn blockers(
     spills: &[(u32, u64)],
     thrash: Option<&Thrash>,
     power: Option<&PowerState>,
     commit: Option<(u64, u64)>,
     max_commit_pct: u32,
+) -> Vec<String> {
+    blockers_with_min_commit(spills, thrash, power, commit, max_commit_pct, 0)
+}
+
+#[cfg(test)]
+pub fn blockers_with_min_commit(
+    spills: &[(u32, u64)],
+    thrash: Option<&Thrash>,
+    power: Option<&PowerState>,
+    commit: Option<(u64, u64)>,
+    max_commit_pct: u32,
+    min_avail_commit_mib: u64,
+) -> Vec<String> {
+    blockers_with_ram_limits(spills, thrash, power, commit, max_commit_pct, min_avail_commit_mib, None, 0)
+}
+
+/// Every health condition that blocks admission or triggers memory-pressure gating, in order:
+/// spill, thrash, power cap, commit charge %, available commit MiB, free physical RAM MiB.
+#[allow(clippy::too_many_arguments)]
+pub fn blockers_with_ram_limits(
+    spills: &[(u32, u64)],
+    thrash: Option<&Thrash>,
+    power: Option<&PowerState>,
+    commit: Option<(u64, u64)>,
+    max_commit_pct: u32,
+    min_avail_commit_mib: u64,
+    avail_ram_mib: Option<u64>,
+    min_free_ram_mib: u64,
 ) -> Vec<String> {
     let mut out = Vec::new();
     if !spills.is_empty() {
@@ -54,6 +83,13 @@ pub fn blockers(
     if let Some(why) = commit.and_then(|(used, limit)| crate::doctor::commit_gate(used, limit, max_commit_pct)) {
         // Near the commit limit a job that grows pushes the machine into swap, and a failed allocation
         // inside a driver is a blue screen rather than an error message.
+        out.push(why);
+    }
+    if let Some(why) = commit.and_then(|(used, limit)| crate::doctor::avail_commit_gate(used, limit, min_avail_commit_mib))
+    {
+        out.push(why);
+    }
+    if let Some(why) = avail_ram_mib.and_then(|avail| crate::doctor::free_ram_gate(avail, min_free_ram_mib)) {
         out.push(why);
     }
     out
@@ -289,5 +325,41 @@ clears; even then 6,144 MiB does not fit yet"
         assert_eq!(gap(Some(400.0), 1000.0, 30.0), Some(600.0));
         // A clock set backwards is not a gap.
         assert_eq!(gap(Some(2000.0), 1000.0, 2.0), None);
+    }
+
+    #[test]
+    fn min_available_commit_threshold_admits_and_rejects_alongside_pct_gate() {
+        // 38,000 of 69,338 MiB used -> 31,338 MiB (30.60 GiB) available; pct is 55% (<92%).
+        let b = blockers_with_min_commit(&[], None, None, Some((38_000, 69_338)), 92, 32 * 1024);
+        assert_eq!(b.len(), 1);
+        assert!(b[0].contains("available system commit is 31,338 MiB"), "{}", b[0]);
+        assert!(b[0].contains("need at least 32,768 MiB / 32.00 GiB"), "{}", b[0]);
+        // At exactly 32,768 MiB available, admission succeeds.
+        assert!(blockers_with_min_commit(&[], None, None, Some((36_570, 69_338)), 92, 32 * 1024).is_empty());
+        // With min_avail_commit_mib = 0, existing behavior is preserved.
+        assert!(blockers_with_min_commit(&[], None, None, Some((38_000, 69_338)), 92, 0).is_empty());
+        // Both percentage and absolute gates report when both trip.
+        let both = blockers_with_min_commit(&[], None, None, Some((66_000, 69_338)), 92, 32 * 1024);
+        assert_eq!(both.len(), 2);
+    }
+
+    #[test]
+    fn free_ram_floor_gates_alongside_commit_limits() {
+        // Healthy commit (50%), free physical RAM below 6 GiB floor.
+        let b = blockers_with_ram_limits(&[], None, None, Some((35_000, 70_000)), 92, 8 * 1024, Some(5_000), 6 * 1024);
+        assert_eq!(b.len(), 1);
+        assert!(b[0].contains("free physical RAM is 5,000 MiB"), "{}", b[0]);
+        // At or above floor passes.
+        assert!(
+            blockers_with_ram_limits(&[], None, None, Some((35_000, 70_000)), 92, 8 * 1024, Some(6 * 1024), 6 * 1024)
+                .is_empty()
+        );
+        // Unreadable physical RAM (None) never falsely blocks.
+        assert!(blockers_with_ram_limits(&[], None, None, Some((35_000, 70_000)), 92, 8 * 1024, None, 6 * 1024).is_empty());
+        // Disabled floor (0) never blocks.
+        assert!(blockers_with_ram_limits(&[], None, None, Some((35_000, 70_000)), 92, 8 * 1024, Some(100), 0).is_empty());
+        // All three memory gates report together when all three trip.
+        let all = blockers_with_ram_limits(&[], None, None, Some((66_000, 70_000)), 92, 8 * 1024, Some(5_000), 6 * 1024);
+        assert_eq!(all.len(), 3);
     }
 }

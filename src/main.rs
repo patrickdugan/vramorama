@@ -81,15 +81,19 @@ USAGE
       Find the agent transcript whose session launched PID (for untagged processes).
   vramorama run --vram SIZE [--owner NAME] [--detach [--out FILE]] [--wait SECS]
                 [--settle SECS] [--headroom MIB] [--adapter NAME] [--strict-fifo] [--quiet]
-                [--restart N] [--guard-power SECS] [--pause-exit CODE] [--enforce-vram SLACK_MIB]
-                [--max-commit PCT] [--allow-display-off] [--no-keep-awake] [--keep-tree]
+                [--restart N] [--guard-power SECS] [--guard-ram SECS] [--pause-exit CODE]
+                [--enforce-vram SLACK_MIB] [--enforce-ram SIZE] [--guard-idle SECS]
+                [--max-commit PCT] [--min-avail-commit-gib GIB] [--min-free-ram-gib GIB]
+                [--allow-display-off] [--no-keep-awake] [--keep-tree]
                 [--after TARGET]... [--after-quiet SECS] [--pending-secs SECS] -- COMMAND...
       Wait until SIZE (e.g. 9G, 6000M) fits on the card, first come first served, then
       run COMMAND tagged VRAMORAMA_LEASE=<id> and keep the reservation until it and its
       children exit. A small request may go ahead of a larger one that cannot start yet, if
       the larger one would still fit afterwards (--strict-fifo turns that off). Nothing is
-      admitted while the card is power-capped (see `power`) or the system commit charge is at
-      or above --max-commit PCT of its limit (default 92; 0 turns that off). Every check reads
+      admitted while the card is power-capped (see `power`), the system commit charge is at
+      or above --max-commit PCT of its limit (default 92; 0 turns that off), available commit is
+      below --min-avail-commit-gib GIB, or free physical RAM is below --min-free-ram-gib GIB.
+      Every check reads
       the card afresh, every 2 s and at once when Windows reports a power change (AC or battery,
       plan, power mode, display, lid, sleep and resume); a waiting line names every condition
       that blocks, with the time it was read, and is repeated each minute. While the job runs
@@ -118,18 +122,29 @@ USAGE
       Supervised runs (opt-in, the job stays attached to this process; they only ever stop a job
       that `run` itself started):
         --restart N          start the job again, up to N times, after a Windows GPU reset (a TDR
-                             event logged while it ran) or a --guard-power stop; the job should
-                             resume from its own checkpoint. Other failures are not retried.
-                             After a --guard-power stop it waits until nothing (power cap, spill,
-                             commit charge) has blocked for 1.5 guard windows, doubled for each
-                             fruitless stop in a row (30 min at most); it gives its reservation up
-                             after 5 min of waiting and queues again.
+                             event logged while it ran), a --guard-power stop or a --guard-ram stop;
+                             the job should resume from its own checkpoint. Other failures are not
+                             retried. After a guard stop it waits until nothing (power cap, spill,
+                             commit charge, free RAM) has blocked for 1.5 guard windows, doubled for
+                             each fruitless stop in a row (30 min at most); it gives its reservation
+                             up after 5 min of waiting and queues again.
         --guard-power SECS   stop the job if the card stays power-capped for SECS seconds.
+        --guard-ram SECS     stop the job if host RAM/commit limits (--min-free-ram-gib,
+                             --max-commit, --min-avail-commit-gib) stay breached for SECS seconds;
+                             restarted like --guard-power once memory clears.
         --pause-exit CODE    the job exits with CODE when it sees the card blocked and has
                              saved its checkpoint (between steps, not mid-kernel); it is
                              restarted like a --guard-power stop; only a pause within
                              3 min of the start lengthens the next wait.
         --enforce-vram MIB   stop the job if it holds more than its lease plus MIB.
+        --enforce-ram SIZE   stop the job if its process tree's private RAM exceeds SIZE (e.g. 12G);
+                             not restarted.
+        --guard-idle SECS    stop the job if its GPU compute use has stayed at or under 1% for SECS
+                             seconds straight: it loaded a model (a server, a one-shot script) and
+                             nothing has used it since, so the lease is freed instead of sitting on
+                             the card unattended. A stop here is not restarted. Not read from
+                             total utilization: a burst of real use at any point resets the clock,
+                             so a server that is actually answering requests is never touched.
   vramorama power [--json] [--adapter NAME]
       Board power, the enforced power limit and the driver's default limit. A laptop GPU held
       to under half its default (a 15 W cap against 80 W) runs many times slower, and one long
@@ -148,6 +163,11 @@ USAGE
       recent GPU resets and the crash record. Changes no setting.
   vramorama leases [--json] [--headroom MIB] [--adapter NAME]
       Current leases, and how much a new request could get now.
+  vramorama preempt [--dry-run] [--slack MIB] [--headroom MIB] [--min-free MIB] [--force] [--adapter NAME]
+      Check actual VRAM use vs. projected leases. When 2+ leases are admitted, at least one overruns
+      its lease by more than --slack (default 512 MiB), and free VRAM drops below --headroom + --min-free
+      (default 512 + 1536 MiB), push the 2nd (newest) admitted lease back into the queue with its VRAM
+      raised to its observed usage. With --force, stop an older runner's job and re-queue it immediately.
   vramorama tag LEASE PID... [--force]
       Attribute processes to an admitted lease: the memory they hold on the card counts as the lease's
       own (WSL's GPU memory shows as an untagged vmwp.exe), and its reservation starts over. Only the
@@ -169,7 +189,7 @@ USAGE
       that would free their memory. With --ram, free RAM instead: jobs of ended sessions
       holding 1 GiB or more, or the PIDs you name. A job that something above restarts is
       stopped from the top, with its tree (taskkill /T). reclaim only prints the command; vramorama
-      stops a process only when it is a job `run` started with --guard-power or --enforce-vram.
+      stops a process only when it is a job `run` started with --guard-power, --guard-ram, --enforce-vram, --enforce-ram or --guard-idle.
 
 OPTIONS
   --json        machine-readable output
@@ -218,6 +238,9 @@ pub struct Opts {
     pub min_ram: Option<u64>,
     pub days: Option<f64>,
     pub last: Option<usize>,
+    pub dry_run: bool,
+    pub slack_mib: Option<u64>,
+    pub min_free_mib: Option<u64>,
     pub positional: Vec<String>,
 }
 
@@ -248,6 +271,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
             "--last" => o.last = Some(value("--last")?.parse().map_err(|_| "--last takes a count")?),
             "--force" => o.force = true,
+            "--dry-run" => o.dry_run = true,
+            "--slack" => o.slack_mib = Some(value("--slack")?.parse().map_err(|_| "--slack takes MiB")?),
+            "--min-free" => o.min_free_mib = Some(value("--min-free")?.parse().map_err(|_| "--min-free takes MiB")?),
             "--ram" => o.ram = true,
             "--no-open" => o.no_open = true,
             "--port" => o.port = Some(value("--port")?.parse().map_err(|_| "--port takes a number from 0 to 65535")?),
@@ -322,8 +348,8 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "run" => os_run(rest),
-        "ps" | "sessions" | "ram" | "thrash" | "watch" | "trace" | "leases" | "idle" | "gui" | "power" | "crashes"
-        | "doctor" => os_command(cmd, parse_opts(rest)?).map(|()| 0),
+        "ps" | "sessions" | "ram" | "thrash" | "watch" | "trace" | "leases" | "preempt" | "idle" | "gui" | "power"
+        | "crashes" | "doctor" => os_command(cmd, parse_opts(rest)?).map(|()| 0),
         "reclaim" => os_reclaim(parse_opts(rest)?),
         "tag" | "renew" => os_tag(cmd, parse_opts(rest)?).map(|()| 0),
         other => Err(format!("unknown command {other}; see --help")),
@@ -345,6 +371,14 @@ fn os_command(cmd: &str, o: Opts) -> Result<(), String> {
         }
         "watch" => app::watch(&o),
         "leases" => run::leases(o.json, o.adapter.as_deref(), o.headroom_mib),
+        "preempt" => run::preempt(
+            o.dry_run,
+            o.slack_mib.unwrap_or(ledger::OVERRUN_SLACK_MIB),
+            o.headroom_mib,
+            o.min_free_mib.unwrap_or(ledger::OVERRUN_MIN_FREE_MIB),
+            o.force,
+            o.adapter.as_deref(),
+        ),
         "power" => run::power(o.json, o.adapter.as_deref()),
         "crashes" => forensics::crashes(&o),
         "doctor" => forensics::doctor(&o),
@@ -390,6 +424,8 @@ fn os_run(args: &[String]) -> Result<i32, String> {
         quiet: false,
         strict_fifo: false,
         max_commit_pct: doctor::DEFAULT_MAX_COMMIT_PCT,
+        min_avail_commit_mib: 0,
+        min_free_ram_mib: 0,
         awake: sys::Awake::SystemAndDisplay,
         keep_tree: false,
         policy: guard::Policy::default(),
@@ -422,6 +458,22 @@ fn os_run(args: &[String]) -> Result<i32, String> {
                     .filter(|p| *p <= 100)
                     .ok_or("--max-commit takes a percentage from 0 to 100")?
             }
+            "--min-avail-commit-gib" => {
+                let gib: f64 = value("--min-avail-commit-gib")?
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+                    .ok_or("--min-avail-commit-gib takes non-negative GiB")?;
+                o.min_avail_commit_mib = (gib * 1024.0).ceil() as u64;
+            }
+            "--min-free-ram-gib" => {
+                let gib: f64 = value("--min-free-ram-gib")?
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+                    .ok_or("--min-free-ram-gib takes non-negative GiB")?;
+                o.min_free_ram_mib = (gib * 1024.0).ceil() as u64;
+            }
             "--after" => o.after.push(after::Target::parse(&value("--after")?)?),
             "--after-quiet" => o.after_quiet_secs = secs(value("--after-quiet")?, "--after-quiet")?,
             "--pending-secs" => o.pending_secs = secs(value("--pending-secs")?, "--pending-secs")?,
@@ -430,6 +482,7 @@ fn os_run(args: &[String]) -> Result<i32, String> {
             "--keep-tree" => o.keep_tree = true,
             "--restart" => o.policy.restarts = value("--restart")?.parse().map_err(|_| "--restart takes a count")?,
             "--guard-power" => o.policy.guard_power_secs = Some(secs(value("--guard-power")?, "--guard-power")?),
+            "--guard-ram" => o.policy.guard_ram_secs = Some(secs(value("--guard-ram")?, "--guard-ram")?),
             "--pause-exit" => {
                 let code: i32 = value("--pause-exit")?.parse().map_err(|_| "--pause-exit takes an exit code")?;
                 if code == 0 || code == 3 {
@@ -441,6 +494,8 @@ fn os_run(args: &[String]) -> Result<i32, String> {
                 o.policy.enforce_vram_slack_mib =
                     Some(value("--enforce-vram")?.parse().map_err(|_| "--enforce-vram takes MiB of slack")?)
             }
+            "--enforce-ram" => o.policy.enforce_ram_mib = Some(ledger::parse_size_mib(&value("--enforce-ram")?)?),
+            "--guard-idle" => o.policy.guard_idle_secs = Some(secs(value("--guard-idle")?, "--guard-idle")?),
             s => return Err(format!("unknown run option {s}; see --help")),
         }
     }
@@ -451,9 +506,11 @@ fn os_run(args: &[String]) -> Result<i32, String> {
         return Err("--out only applies with --detach".into());
     }
     if o.detach && o.policy.supervised() {
-        return Err("--restart, --guard-power and --enforce-vram need `run` to stay attached; \
+        return Err(
+            "--restart, --guard-power, --guard-ram, --enforce-vram, --enforce-ram and --guard-idle need `run` to stay attached; \
 start `run` itself detached (for example with Start-Process or the agent's own background launch)"
-            .into());
+                .into(),
+        );
     }
     run::run(&o)
 }

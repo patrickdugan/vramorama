@@ -347,6 +347,39 @@ pub fn commit_gate(used_mib: u64, limit_mib: u64, max_pct: u32) -> Option<String
     })
 }
 
+pub fn avail_commit_gate(used_mib: u64, limit_mib: u64, min_avail_mib: u64) -> Option<String> {
+    if min_avail_mib == 0 || limit_mib == 0 {
+        return None;
+    }
+    let avail_mib = limit_mib.saturating_sub(used_mib);
+    (avail_mib < min_avail_mib).then(|| {
+        format!(
+            "available system commit is {} MiB ({:.2} GiB; need at least {} MiB / {:.2} GiB)",
+            thousands(avail_mib),
+            avail_mib as f64 / 1024.0,
+            thousands(min_avail_mib),
+            min_avail_mib as f64 / 1024.0
+        )
+    })
+}
+
+/// The physical free-RAM admission and guard gate used by `vramorama run`: Some(reason) while
+/// free physical RAM is below `min_free_mib`.
+pub fn free_ram_gate(avail_ram_mib: u64, min_free_mib: u64) -> Option<String> {
+    if min_free_mib == 0 {
+        return None;
+    }
+    (avail_ram_mib < min_free_mib).then(|| {
+        format!(
+            "free physical RAM is {} MiB ({:.2} GiB; need at least {} MiB / {:.2} GiB)",
+            thousands(avail_ram_mib),
+            avail_ram_mib as f64 / 1024.0,
+            thousands(min_free_mib),
+            min_free_mib as f64 / 1024.0
+        )
+    })
+}
+
 pub fn render(findings: &[Finding], width: usize) -> String {
     use std::fmt::Write;
     let mut out = String::new();
@@ -566,6 +599,14 @@ mod tests {
         assert!(g.contains("104,000 of 112,080"));
         assert_eq!(commit_gate(111_000, 112_080, 0), None);
         assert_eq!(commit_gate(1, 0, 92), None);
+    }
+
+    #[test]
+    fn free_ram_gate_blocks_below_floor() {
+        assert_eq!(free_ram_gate(4_096, 0), None);
+        assert_eq!(free_ram_gate(6_144, 6_144), None);
+        let g = free_ram_gate(5_120, 6_144).unwrap();
+        assert!(g.contains("free physical RAM is 5,120 MiB (5.00 GiB; need at least 6,144 MiB / 6.00 GiB)"), "{g}");
     }
 
     #[test]

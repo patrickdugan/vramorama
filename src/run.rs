@@ -47,6 +47,10 @@ pub struct RunOpts {
     pub strict_fifo: bool,
     /// Do not admit while the system commit charge is at or above this percentage of its limit (0: no limit).
     pub max_commit_pct: u32,
+    /// Do not admit while available system commit is below this many MiB (0: no limit).
+    pub min_avail_commit_mib: u64,
+    /// Do not admit while free physical RAM is below this many MiB (0: no limit).
+    pub min_free_ram_mib: u64,
     /// What the running job asks of the power manager (see `sys::KeepAwake`).
     pub awake: crate::sys::Awake,
     /// Leave processes the job left behind running, and do not tie the job's lifetime to this process.
@@ -106,6 +110,9 @@ fn pick_card(want: Option<&str>) -> Result<Card, String> {
 struct View {
     used_mib: u64,
     by_lease: HashMap<String, u64>,
+    /// The highest GPU compute percent seen this look across each lease's own processes (`--guard-idle`).
+    /// Absent for a lease none of whose rows reported a percent.
+    by_lease_util: HashMap<String, f64>,
     unleased_mib: u64,
     unleased_procs: usize,
     spills: Vec<(u32, u64)>,
@@ -115,6 +122,8 @@ struct View {
     power: Option<crate::power::PowerState>,
     /// System commit charge and its limit, in MiB.
     commit: Option<(u64, u64)>,
+    /// Free physical RAM, in MiB.
+    ram_avail_mib: Option<u64>,
     /// Every process holding memory on the card except the agents' own, for `--after`.
     holders: Vec<crate::after::Holder>,
 }
@@ -123,11 +132,20 @@ fn observe(sampler: &mut Sampler, scanner: &mut Scanner, card: &Card) -> View {
     let sample = sampler.sample();
     let table = procs::snapshot();
     let mut by_lease = HashMap::new();
+    let mut by_lease_util: HashMap<String, f64> = HashMap::new();
     let (mut unleased_mib, mut unleased_procs) = (0, 0);
     let rows = scanner.rows(&sample, &table, &[card.luid], 1);
     for r in &rows {
         match &r.owner.lease {
-            Some(id) => *by_lease.entry(id.clone()).or_insert(0) += r.mib,
+            Some(id) => {
+                *by_lease.entry(id.clone()).or_insert(0) += r.mib;
+                if let Some(u) = r.util {
+                    let e = by_lease_util.entry(id.clone()).or_insert(0.0);
+                    if u > *e {
+                        *e = u;
+                    }
+                }
+            }
             // Desktop programs hold a little everywhere; count what looks like a job.
             None if r.mib >= 256 => {
                 unleased_mib += r.mib;
@@ -143,9 +161,11 @@ fn observe(sampler: &mut Sampler, scanner: &mut Scanner, card: &Card) -> View {
         dedicated: card.total_mib * MIB,
         software: false,
     };
+    let sys_mem = procs::system_memory();
     View {
         used_mib: sample.adapter_used.get(&card.luid).copied().unwrap_or(0) / MIB,
         by_lease,
+        by_lease_util,
         unleased_mib,
         unleased_procs,
         spills: crate::scan::spills(&adapter, &sample, &rows),
@@ -155,8 +175,8 @@ fn observe(sampler: &mut Sampler, scanner: &mut Scanner, card: &Card) -> View {
         } else {
             None
         },
-        commit: procs::system_memory()
-            .map(|m| (m.commit_limit.saturating_sub(m.commit_avail) / MIB, m.commit_limit / MIB)),
+        commit: sys_mem.map(|m| (m.commit_limit.saturating_sub(m.commit_avail) / MIB, m.commit_limit / MIB)),
+        ram_avail_mib: sys_mem.map(|m| m.avail / MIB),
         holders: rows
             .iter()
             .filter(|r| !r.agent_proc)
@@ -507,6 +527,7 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
         pending_secs: Some(o.pending_secs),
         tagged: Vec::new(),
         lapse_logged: false,
+        requeue_requested: false,
     };
     let mut sampler = Sampler::open()?;
     let mut scanner = Scanner::default();
@@ -574,8 +595,16 @@ pub fn run(o: &RunOpts) -> Result<i32, String> {
             };
             // Spill, thrash, a power cap and the commit charge each stop admission; all that apply are named,
             // and so is this request's own wait behind them.
-            let blockers =
-                admit::blockers(&view.spills, thrashing.as_ref(), view.power.as_ref(), view.commit, o.max_commit_pct);
+            let blockers = admit::blockers_with_ram_limits(
+                &view.spills,
+                thrashing.as_ref(),
+                view.power.as_ref(),
+                view.commit,
+                o.max_commit_pct,
+                o.min_avail_commit_mib,
+                view.ram_avail_mib,
+                o.min_free_ram_mib,
+            );
             // --after work that has not unloaded (or not stayed unloaded long enough) holds this lease back
             // before memory is even considered; the ledger marks it deferred so later requests can backfill.
             let after_note = if o.after.is_empty() {
@@ -750,6 +779,54 @@ fn kill_tree(pid: u32) {
     let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
 }
 
+/// Sum `(private_ws_mib, commit_mib)` across `root_pid` and its live descendants.
+/// Private working set matches Task Manager's "Memory" column; commit counts against the
+/// Windows commit limit (RAM + pagefile). Returns `None` when the root process cannot be
+/// found in `mem`, so `--enforce-ram` never fires on missing telemetry.
+fn tree_ram_mib(
+    root_pid: u32,
+    table: &HashMap<u32, procs::Entry>,
+    mem: &HashMap<u32, procs::Mem>,
+) -> Option<(u64, u64)> {
+    let root = mem.get(&root_pid)?;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&pid, e) in table {
+        if pid != 0 && e.ppid != 0 && e.ppid != pid {
+            children.entry(e.ppid).or_default().push(pid);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(root_pid, root.created)];
+    seen.insert(root_pid);
+    let mut ws_bytes: u64 = 0;
+    let mut commit_bytes: u64 = 0;
+    while let Some((pid, created)) = stack.pop() {
+        let Some(m) = mem.get(&pid) else { continue };
+        ws_bytes = ws_bytes.saturating_add(m.private_ws);
+        commit_bytes = commit_bytes.saturating_add(m.commit);
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if !seen.insert(kid) {
+                    continue;
+                }
+                // Guard against PID reuse: a genuine child cannot predate its parent.
+                let Some(km) = mem.get(&kid) else { continue };
+                if created != 0 && km.created != 0 && km.created < created {
+                    continue;
+                }
+                stack.push((kid, km.created));
+            }
+        }
+    }
+    Some((ws_bytes / MIB, commit_bytes / MIB))
+}
+
+fn job_tree_ram_mib(root_pid: u32) -> Option<(u64, u64)> {
+    let table = procs::snapshot();
+    let mem = procs::memory();
+    tree_ram_mib(root_pid, &table, &mem)
+}
+
 /// Take this lease's place in the queue again after it gave up its reservation while its job was down: the
 /// same test `run` applies at admission, without the settle wait (the card has been clear for a long
 /// stretch by now). None: admitted again. Some(why): not yet.
@@ -759,6 +836,16 @@ fn readmit(root: &Path, me: &mut Lease, o: &RunOpts, card: &Card, view: &View) -
     if !leases.iter().any(|l| l.id == me.id) {
         ledger::write_keep(root, me)?; // removed by hand; put the request back
     }
+    let blockers = admit::blockers_with_ram_limits(
+        &view.spills,
+        None,
+        view.power.as_ref(),
+        view.commit,
+        o.max_commit_pct,
+        o.min_avail_commit_mib,
+        view.ram_avail_mib,
+        o.min_free_ram_mib,
+    );
     let outstanding = ledger::outstanding(&leases, &view.by_lease, unix_now());
     let avail = ledger::available(card.total_mib, view.used_mib, outstanding, o.headroom_mib);
     let admissible = if o.strict_fifo {
@@ -766,6 +853,10 @@ fn readmit(root: &Path, me: &mut Lease, o: &RunOpts, card: &Card, view: &View) -
     } else {
         ledger::may_admit_backfill(me, &leases, avail, card.total_mib.saturating_sub(o.headroom_mib))
     };
+    let then = (!admissible).then(|| admit::then_waiting(o.vram_mib, avail, ledger::queue_position(me, &leases)));
+    if let Some(note) = admit::blocked_note(&blockers, then.as_deref()) {
+        return Ok(Some(note));
+    }
     if !admissible {
         return Ok(Some(admit::then_waiting(o.vram_mib, avail, ledger::queue_position(me, &leases))));
     }
@@ -775,9 +866,10 @@ fn readmit(root: &Path, me: &mut Lease, o: &RunOpts, card: &Card, view: &View) -
     Ok(None)
 }
 
-/// Wait for the job. Unsupervised, that is all. With `--restart`, `--guard-power` or `--enforce-vram` it also
-/// watches the card every few seconds, stops the job when asked to, and starts it again after a GPU reset
-/// or a power-guard stop. Returns the exit code of the last run.
+/// Wait for the job. Unsupervised, that is all. With `--restart`, `--guard-power`, `--guard-ram`,
+/// `--enforce-vram`, `--enforce-ram` or `--guard-idle` it also watches the card and host RAM every
+/// few seconds, stops the job when asked to, and starts it again after a GPU reset, a power-guard
+/// stop or a RAM-guard stop. Returns the exit code of the last run.
 #[allow(clippy::too_many_arguments)]
 fn supervise(
     root: &Path,
@@ -791,7 +883,7 @@ fn supervise(
     scanner: &mut Scanner,
     plog: &mut PowerLog,
 ) -> Result<i32, String> {
-    use crate::guard::{Backoff, ClearGate, Ended, Verdict, Watch, should_restart};
+    use crate::guard::{Backoff, ClearGate, Ended, IDLE_UTIL_PCT, Verdict, Watch, should_restart};
     let policy = &o.policy;
     if !policy.supervised() {
         let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
@@ -814,8 +906,82 @@ fn supervise(
             plog.check(view.power.as_ref(), unix_now());
             let capped = view.power.as_ref().is_some_and(|p| p.capped());
             let used = view.by_lease.get(&me.id).copied().unwrap_or(0);
+            let util = view.by_lease_util.get(&me.id).copied();
             if stopped.is_none() {
-                match watch.judge(policy, unix_now(), capped, used, me.vram_mib) {
+                // Check if `vramorama preempt` requested this lease to step aside and re-queue.
+                let req = ledger::read_all(root).into_iter().any(|l| l.id == me.id && l.requeue_requested);
+                if req {
+                    eprintln!(
+                        "vramorama: lease {} yields the card (requeue requested; observed {} MiB vs leased {} MiB)",
+                        me.id,
+                        thousands(used),
+                        thousands(me.vram_mib)
+                    );
+                    me.vram_mib = me.vram_mib.max(used);
+                    me.state = State::Waiting;
+                    me.admitted_at = None;
+                    me.job_pid = None;
+                    me.job_started = None;
+                    me.renewed_at = None;
+                    me.lapse_logged = false;
+                    me.requeue_requested = false;
+                    if let Ok(_l) = lock(root) {
+                        let _ = ledger::write(root, me);
+                    }
+                    kill_tree(child.id());
+                    let _ = child.wait();
+                    if let Some(t) = tree.take() {
+                        t.release(o.quiet);
+                    }
+                    loop {
+                        let v2 = observe(sampler, scanner, card);
+                        if readmit(root, me, o, card, &v2)?.is_none() {
+                            break;
+                        }
+                        plog.pause(POLL);
+                    }
+                    child = job_command(o, tags).spawn().map_err(|e| format!("could not restart {}: {e}", o.argv[0]))?;
+                    tree = tree_for(&child, o);
+                    me.job_pid = Some(child.id());
+                    me.job_started = procs::created(child.id());
+                    if let Ok(_l) = lock(root) {
+                        let _ = ledger::write_keep(root, me);
+                    }
+                    watch = Watch::default();
+                    continue;
+                }
+                let ram_blockers = if policy.guard_ram_secs.is_some() {
+                    admit::blockers_with_ram_limits(
+                        &[],
+                        None,
+                        None,
+                        view.commit,
+                        o.max_commit_pct,
+                        o.min_avail_commit_mib,
+                        view.ram_avail_mib,
+                        o.min_free_ram_mib,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let (job_ram_mib, job_commit_mib) = if policy.enforce_ram_mib.is_some() {
+                    match job_tree_ram_mib(child.id()) {
+                        Some((ws, commit)) => (Some(ws), Some(commit)),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                match watch.judge_with_ram(
+                    policy,
+                    unix_now(),
+                    capped,
+                    used,
+                    me.vram_mib,
+                    util,
+                    !ram_blockers.is_empty(),
+                    job_ram_mib,
+                ) {
                     Verdict::Fine => {}
                     Verdict::StopPower { capped_for } => {
                         eprintln!(
@@ -833,6 +999,41 @@ fn supervise(
                             thousands(limit_mib)
                         );
                         stopped = Some(Ended::VramGuard);
+                        kill_tree(child.id());
+                    }
+                    Verdict::StopJobRam { used_mib, limit_mib } => {
+                        let commit_note =
+                            job_commit_mib.map(|c| format!("; commit {} MiB", thousands(c))).unwrap_or_default();
+                        eprintln!(
+                            "vramorama: lease {} stops its job: its process tree uses {} MiB private RAM{commit_note}, over its --enforce-ram limit of {} MiB",
+                            me.id,
+                            thousands(used_mib),
+                            thousands(limit_mib)
+                        );
+                        stopped = Some(Ended::JobRamLimit);
+                        kill_tree(child.id());
+                    }
+                    Verdict::StopRam { pressed_for } => {
+                        let why = if ram_blockers.is_empty() {
+                            "system RAM/commit pressure".to_string()
+                        } else {
+                            ram_blockers.join("; also ")
+                        };
+                        eprintln!(
+                            "vramorama: lease {} stops its job: {why} persisted for {pressed_for:.0}s",
+                            me.id
+                        );
+                        stopped = Some(Ended::RamGuard);
+                        kill_tree(child.id());
+                    }
+                    Verdict::StopIdle { idle_for } => {
+                        eprintln!(
+                            "vramorama: lease {} stops its job: it has stayed at or under {IDLE_UTIL_PCT:.0}% GPU use for {}, holding {} MiB untouched",
+                            me.id,
+                            duration(idle_for),
+                            thousands(used)
+                        );
+                        stopped = Some(Ended::IdleGuard);
                         kill_tree(child.id());
                     }
                 }
@@ -885,9 +1086,19 @@ fn supervise(
             let now = unix_now();
             plog.check(view.power.as_ref(), now);
             // The same health conditions that stop a new lease from being admitted: a power cap, memory
-            // spilled into RAM, and a commit charge near its limit. A restart that lands in any of them
-            // spends a restart and loads the whole job onto a scarce card and scarce RAM for nothing.
-            let blockers = admit::blockers(&view.spills, None, view.power.as_ref(), view.commit, o.max_commit_pct);
+            // spilled into RAM, a commit charge near its limit, and low free physical RAM. A restart
+            // that lands in any of them spends a restart and loads the whole job onto a scarce card
+            // and scarce RAM for nothing.
+            let blockers = admit::blockers_with_ram_limits(
+                &view.spills,
+                None,
+                view.power.as_ref(),
+                view.commit,
+                o.max_commit_pct,
+                o.min_avail_commit_mib,
+                view.ram_avail_mib,
+                o.min_free_ram_mib,
+            );
             let note = if gate.open(now, !blockers.is_empty(), need) {
                 if !released {
                     break;
@@ -1021,6 +1232,146 @@ fn wmi_launch(argv: &[String], out: Option<&str>, tags: &[(&str, String)]) -> Re
     }
 }
 
+/// `vramorama preempt`: inspect actual VRAM use vs. projected leases and, when two or more leases are
+/// admitted with an overrun leaving the card tight, push the 2nd (most recently admitted) lease back into
+/// the queue with its `vram_mib` raised to its observed footprint so it cannot under-lease again.
+pub fn preempt(
+    dry_run: bool,
+    slack_mib: u64,
+    headroom_mib: u64,
+    min_free_mib: u64,
+    force: bool,
+    adapter: Option<&str>,
+) -> Result<(), String> {
+    let root =
+        ledger::dir().ok_or("cannot find your profile folder (USERPROFILE) for the ledger; set VRAMORAMA_HOME")?;
+    let card = pick_card(adapter)?;
+    let mut sampler = Sampler::open()?;
+    let view = observe(&mut sampler, &mut Scanner::default(), &card);
+    let leases = {
+        let _l = lock(&root)?;
+        prune(&root, &view.by_lease)
+    };
+    let ovs = ledger::overruns(&leases, &view.by_lease, slack_mib);
+    for ov in &ovs {
+        println!(
+            "overrun: lease {} uses {} MiB vs {} MiB leased (+{} MiB)",
+            ov.id,
+            thousands(ov.used_mib),
+            thousands(ov.leased_mib),
+            thousands(ov.over_mib)
+        );
+    }
+    let Some(victim_info) = ledger::overrun_victim(
+        &leases,
+        &view.by_lease,
+        card.total_mib,
+        view.used_mib,
+        headroom_mib,
+        slack_mib,
+        min_free_mib,
+    ) else {
+        println!(
+            "no overrun victim to preempt on {} ({} / {} MiB in use, headroom {} MiB, min-free {} MiB, slack {} MiB)",
+            card.name,
+            thousands(view.used_mib),
+            thousands(card.total_mib),
+            thousands(headroom_mib),
+            thousands(min_free_mib),
+            thousands(slack_mib)
+        );
+        return Ok(());
+    };
+    let victim = leases
+        .iter()
+        .find(|l| l.id == victim_info.id)
+        .ok_or_else(|| format!("victim lease {} disappeared", victim_info.id))?
+        .clone();
+    let new_vram_mib = victim_info.used_mib.max(victim.vram_mib);
+    println!(
+        "victim: lease {} ({}) — using {} MiB vs {} MiB leased (+{} MiB); target re-queue VRAM = {} MiB",
+        victim.id,
+        victim.owner.as_deref().unwrap_or("–"),
+        thousands(victim_info.used_mib),
+        thousands(victim_info.leased_mib),
+        thousands(victim_info.over_mib),
+        thousands(new_vram_mib)
+    );
+    if dry_run {
+        println!("(dry-run: no process stopped, no lease modified)");
+        return Ok(());
+    }
+    // Always record requeue_requested so an updated supervisor can yield cleanly on its next poll.
+    {
+        let _l = lock(&root)?;
+        let mut marked = victim.clone();
+        marked.requeue_requested = true;
+        ledger::write(&root, &marked)?;
+    }
+    if !force {
+        println!(
+            "set requeue_requested on lease {} (its supervisor will yield and re-queue; pass --force to stop and re-queue an older runner immediately)",
+            victim.id
+        );
+        return Ok(());
+    }
+    // --force: stop the job tree and old runner, then re-queue a fresh waiting `vramorama run` with the
+    // observed VRAM so the job goes back in the queue instead of staying dead.
+    let job_pid = victim.job_pid;
+    let runner_pid = victim.runner_pid;
+    if let Some(pid) = job_pid {
+        kill_tree(pid);
+    }
+    if runner_pid != std::process::id() {
+        kill_tree(runner_pid);
+    }
+    {
+        let _l = lock(&root)?;
+        ledger::remove(&root, &victim.id);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("run").arg("--vram").arg(format!("{new_vram_mib}M"));
+    if let Some(owner) = &victim.owner {
+        cmd.arg("--owner").arg(owner);
+    }
+    cmd.arg("--headroom").arg(headroom_mib.to_string());
+    cmd.arg("--");
+    cmd.arg("cmd.exe").arg("/d").arg("/s").arg("/c").arg(&victim.cmd);
+    if let Some(cwd) = &victim.cwd {
+        if Path::new(cwd).is_dir() {
+            cmd.current_dir(cwd);
+        }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+    match cmd.spawn() {
+        Ok(child) => {
+            println!(
+                "preempted lease {} (stopped job {:?} / runner {}) and re-queued as runner pid {} requesting {} MiB",
+                victim.id,
+                job_pid,
+                runner_pid,
+                child.id(),
+                thousands(new_vram_mib)
+            );
+        }
+        Err(e) => {
+            println!(
+                "preempted lease {} (stopped job {:?} / runner {}); could not auto-respawn into queue ({e}); command was:\n  {} run --vram {}M {}-- {}",
+                victim.id,
+                job_pid,
+                runner_pid,
+                exe.display(),
+                new_vram_mib,
+                victim.owner.as_deref().map_or(String::new(), |o| format!("--owner {o} ")),
+                victim.cmd
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `vramorama power`: board power against the power limits, for each NVIDIA card.
 pub fn power(json_out: bool, adapter: Option<&str>) -> Result<(), String> {
     let mut all = crate::nvml::read();
@@ -1090,7 +1441,14 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
             .map(|l| {
                 let mut v = l.to_json();
                 if let Value::Obj(kv) = &mut v {
-                    kv.push(("using_mib".into(), view.by_lease.get(&l.id).copied().unwrap_or(0).into()));
+                    let using = view.by_lease.get(&l.id).copied().unwrap_or(0);
+                    let overrun = if l.state == State::Admitted {
+                        using.saturating_sub(l.vram_mib)
+                    } else {
+                        0
+                    };
+                    kv.push(("using_mib".into(), using.into()));
+                    kv.push(("overrun_mib".into(), overrun.into()));
                     kv.push(("reservation_lapsed".into(), ledger::reservation_lapsed(l, now).into()));
                     let (state, left) = match ledger::reservation(l, now) {
                         ledger::Reservation::Held => ("held", None),
@@ -1194,6 +1552,32 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
         );
         println!("{}", ellipsize(&line, width));
     }
+    for ov in ledger::overruns(&leases, &view.by_lease, ledger::OVERRUN_SLACK_MIB) {
+        println!(
+            "  WARNING lease {} uses {} MiB vs {} MiB leased (+{} MiB over lease)",
+            ov.id,
+            thousands(ov.used_mib),
+            thousands(ov.leased_mib),
+            thousands(ov.over_mib)
+        );
+    }
+    if let Some(victim) = ledger::overrun_victim(
+        &leases,
+        &view.by_lease,
+        card.total_mib,
+        view.used_mib,
+        headroom_mib,
+        ledger::OVERRUN_SLACK_MIB,
+        ledger::OVERRUN_MIN_FREE_MIB,
+    ) {
+        println!(
+            "  WARNING overrun pressure on {}: `vramorama preempt --force` would push lease {} (using {} MiB vs {} MiB leased) back into the queue",
+            card.name,
+            victim.id,
+            thousands(victim.used_mib),
+            thousands(victim.leased_mib)
+        );
+    }
     for l in &leases {
         if let ledger::Reservation::Pending { left } = ledger::reservation(l, now) {
             println!(
@@ -1218,4 +1602,38 @@ pub fn leases(json_out: bool, adapter: Option<&str>, headroom_mib: u64) -> Resul
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(ppid: u32) -> procs::Entry {
+        procs::Entry { ppid, exe: "test.exe".into() }
+    }
+
+    fn mem(created: u64, ws_mib: u64, commit_mib: u64) -> procs::Mem {
+        procs::Mem { created, private_ws: ws_mib * MIB, ws: ws_mib * MIB, peak_ws: ws_mib * MIB, commit: commit_mib * MIB }
+    }
+
+    #[test]
+    fn tree_ram_sums_descendants_skips_reused_pids_and_handles_missing_root() {
+        let mut table = HashMap::new();
+        table.insert(10, entry(1));
+        table.insert(20, entry(10));
+        table.insert(30, entry(20)); // grandchild
+        table.insert(40, entry(10)); // reused pid: older than parent 10
+        table.insert(50, entry(99)); // unrelated process
+
+        let mut mem_map = HashMap::new();
+        mem_map.insert(10, mem(1000, 500, 700));
+        mem_map.insert(20, mem(1100, 1024, 1500));
+        mem_map.insert(30, mem(1200, 2048, 2500));
+        mem_map.insert(40, mem(500, 9999, 9999));
+        mem_map.insert(50, mem(1500, 8888, 8888));
+
+        assert_eq!(tree_ram_mib(10, &table, &mem_map), Some((3572, 4700)));
+        assert_eq!(tree_ram_mib(999, &table, &mem_map), None);
+        assert_eq!(tree_ram_mib(10, &table, &HashMap::new()), None);
+    }
 }

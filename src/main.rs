@@ -92,7 +92,8 @@ USAGE
       the larger one would still fit afterwards (--strict-fifo turns that off). Nothing is
       admitted while the card is power-capped (see `power`), the system commit charge is at
       or above --max-commit PCT of its limit (default 92; 0 turns that off), available commit is
-      below --min-avail-commit-gib GIB, or free physical RAM is below --min-free-ram-gib GIB.
+      below --min-avail-commit-gib GIB, or free physical RAM is below --min-free-ram-gib GIB
+      (default from env VRAMORAMA_MIN_FREE_RAM_GIB when set, else 0).
       Every check reads
       the card afresh, every 2 s and at once when Windows reports a power change (AC or battery,
       plan, power mode, display, lid, sleep and resume); a waiting line names every condition
@@ -401,6 +402,16 @@ fn os_command(cmd: &str, o: Opts) -> Result<(), String> {
     }
 }
 
+fn env_min_free_ram_mib(raw: Option<&str>) -> Result<u64, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(0) };
+    let gib: f64 = s
+        .parse()
+        .ok()
+        .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+        .ok_or("VRAMORAMA_MIN_FREE_RAM_GIB takes non-negative GiB")?;
+    Ok((gib * 1024.0).ceil() as u64)
+}
+
 /// `run` options come before `--`; everything after it is the command.
 #[cfg(windows)]
 fn os_run(args: &[String]) -> Result<i32, String> {
@@ -425,7 +436,7 @@ fn os_run(args: &[String]) -> Result<i32, String> {
         strict_fifo: false,
         max_commit_pct: doctor::DEFAULT_MAX_COMMIT_PCT,
         min_avail_commit_mib: 0,
-        min_free_ram_mib: 0,
+        min_free_ram_mib: env_min_free_ram_mib(std::env::var("VRAMORAMA_MIN_FREE_RAM_GIB").ok().as_deref())?,
         awake: sys::Awake::SystemAndDisplay,
         keep_tree: false,
         policy: guard::Policy::default(),
@@ -575,5 +586,20 @@ fn main() {
             eprintln!("vramorama: {e}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_min_free_ram_parses_gib_and_rejects_bad_values() {
+        assert_eq!(env_min_free_ram_mib(None), Ok(0));
+        assert_eq!(env_min_free_ram_mib(Some("  ")), Ok(0));
+        assert_eq!(env_min_free_ram_mib(Some("6")), Ok(6 * 1024));
+        assert_eq!(env_min_free_ram_mib(Some("6.5")), Ok(6656));
+        assert!(env_min_free_ram_mib(Some("-1")).is_err());
+        assert!(env_min_free_ram_mib(Some("abc")).is_err());
     }
 }
